@@ -1,36 +1,87 @@
-// Desktop (native window) version of bmus, built on bare-native.
+// bmus-gui: a native desktop music player built on bare-native.
 // Build with: npm run make
 const fs = require('bare-fs')
 const os = require('bare-os')
-const { join, dirname, basename } = require('bare-path')
-const { Window, Switch, TextInput } = require('bare-native')
+const { join, dirname, basename, relative } = require('bare-path')
+const { Window, Clipboard, Alert, TextInput } = require('bare-native')
 const Player = require('./lib/player.js')
+const Peers = require('./lib/peers.js')
+const { saveCover } = require('./lib/covers.js')
 const {
-  filterAudioFiles,
+  listDirectory,
   searchAudioFiles,
   readTrackMetadata,
+  mapLimit,
   formatDuration,
-  mapLimit
+  stripExtension
 } = require('./lib/utils.js')
-const { theme, view, text, button, List } = require('./lib/native-ui.js')
+const {
+  theme,
+  view,
+  text,
+  label,
+  spacer,
+  clickable,
+  Button,
+  Cover,
+  List
+} = require('./lib/native-ui.js')
 
-const METADATA_CONCURRENCY = 8
+const METADATA_CONCURRENCY = 4
+const METADATA_LIMIT = 300 // tracks per folder whose tags are read up front
+const SIDEBAR_WIDTH = 240
+const NOW_PLAYING_WIDTH = 300
+const STATUS_MS = 4000
+
+const MAIN_STYLE = { flex: 1, flexDirection: 'column' }
+
+const HOME = os.homedir()
+const MUSIC = join(HOME, 'Music')
 
 class App {
   constructor() {
-    this.cwd = os.homedir()
+    this.cwd = null
     this.folders = []
-    this.tracks = [] // every audio file of the current folder (or search)
-    this.filter = ''
-    this.searching = false
+    this.tracks = []
+    this.includeSubfolders = false
+    this.generation = 0 // bumped on every navigation so late results are dropped
+    this.meta = new Map() // file -> { value, promise }
+    this.folderCovers = new Map() // dir -> cover image next to the files
     this.playing = false
+    this.loading = false // a remote song is being downloaded before it plays
+    this.playToken = 0 // bumped on every play request, so a slow download can't win
     this.elapsed = 0
+    this._statusTimer = null
+    this._queueSync = null
+
+    // dcent-beats: browsing is 'folder' (local files) or 'drive' (a Hyperdrive)
+    this.mode = 'folder'
+    this.driveId = null
+    this.drives = [] // sidebar rows, from peers.list()
+    this.peers = new Peers(storageDir())
+    this.peersReady = false
+
     this.player = new Player(
       () => this._onTrackEnded(),
-      (e, track) => this._status(`Cannot play ${track.name}: ${e.message || e}`, true)
+      (e, track) => {
+        this.playing = false
+        this._render()
+        this._status(`Can't play “${this._info(track).title}”`, true)
+      }
     )
 
-    this._build()
+    this.root = view({ flex: 1, flexDirection: 'column', backgroundColor: theme.bg }, [
+      view({ flex: 1, flexDirection: 'row' }, [
+        this._buildSidebar(),
+        divider('vertical'),
+        this._buildBrowser(),
+        divider('vertical'),
+        this._buildNowPlaying()
+      ]),
+      divider('horizontal'),
+      this._buildTransport()
+    ])
+
     setInterval(() => this._tick(), 1000)
   }
 
@@ -38,335 +89,1023 @@ class App {
     try {
       await this.player.ready()
     } catch (e) {
-      this._status(`Audio device unavailable: ${e.message}`, true)
+      this._status('No audio device available', true)
     }
-    await this.open(this.cwd)
+    await this.open((await exists(MUSIC)) ? MUSIC : HOME)
+
+    try {
+      await this.peers.ready()
+      this.peersReady = true
+      this.peers.on('update', (id) => this._onDriveUpdate(id))
+    } catch (e) {
+      this._status('Sharing unavailable — is bmus already running?', true)
+    }
+    this._renderDrives()
   }
 
-  // --- layout ---------------------------------------------------------------
+  // --- layout ------------------------------------------------------------------
 
-  _build() {
-    // Now playing bar
-    this.nowTitle = text('Nothing playing', { fontSize: 16, fontWeight: 700 })
-    this.nowSub = text('Add tracks to the queue and press play', {
-      color: theme.muted,
-      fontSize: 12,
-      marginTop: 2
-    })
-    this.time = text('0:00', { color: theme.muted, fontSize: 13, marginRight: 12 })
-    this.progress = view({ height: 3, width: '0%', backgroundColor: theme.accent })
+  _buildSidebar() {
+    this.folderName = text('', { fontSize: 15, fontWeight: 700, marginTop: 14 })
+    this.folderPath = text('', { color: theme.faint, fontSize: 11, marginTop: 3 }, 2)
 
-    this.shuffle = new Switch()
-    this.shuffle.on('change', (on) => {
-      if (on !== this.player.random) this.player.toggleRandom()
+    const nav = view({ flexDirection: 'row', gap: 6, marginTop: 12 }, [
+      new Button('‹  Back', () => this.open(dirname(this.cwd))).root,
+      new Button('Home', () => this.open(HOME), { variant: 'ghost' }).root,
+      new Button('Music', () => this.open(MUSIC), { variant: 'ghost' }).root
+    ])
+
+    this.folderList = new List({
+      empty: 'No subfolders',
+      rowHeight: 30,
+      onPress: (i) => this.open(join(this.cwd, this.folders[i]))
     })
+
+    this.driveList = new List({
+      empty: 'Starting…',
+      rowHeight: 30,
+      onPress: (i) => this.openDrive(this.drives[i].id)
+    })
+
+    return view({ width: SIDEBAR_WIDTH, backgroundColor: theme.sidebar }, [
+      view({ paddingHorizontal: 16, paddingTop: 18, paddingBottom: 12 }, [
+        label('Library'),
+        nav,
+        // The current folder is a way back to it from a shared drive
+        clickable(view({}, [this.folderName, this.folderPath]), () => this.open(this.cwd))
+      ]),
+      divider('horizontal'),
+      this.folderList.root,
+      divider('horizontal'),
+      view({ flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8 }, [
+        label('Shared music'),
+        spacer(),
+        new Button('+  Add', () => this.openAddPanel(), { variant: 'ghost' }).root
+      ]),
+      view({ height: 160 }, [this.driveList.root])
+    ])
+  }
+
+  _buildBrowser() {
+    this.headerCover = new Cover(132, 8)
+    this.headerKind = label('Folder')
+    this.headerTitle = text('', { fontSize: 26, fontWeight: 800, marginTop: 4 }, 2)
+    this.headerMeta = text('', { color: theme.muted, fontSize: 12, marginTop: 6 })
+    this.headerHint = text('', { color: theme.faint, fontSize: 12, marginTop: 4 }, 2)
+
+    this.subfoldersButton = new Button('Include subfolders', () => this.toggleSubfolders(), {
+      variant: 'ghost'
+    })
+
+    this.shareButton = new Button('Share with friends', () => this.share(), { variant: 'ghost' })
+    this.copyKeyButton = new Button('Copy key', () => this.copyKey(), { variant: 'ghost' })
+    this.unfollowButton = new Button('Remove', () => this.removeDrive(), { variant: 'ghost' })
+    this.clearDriveButton = new Button('Clear drive', () => this.clearDrive(), { variant: 'ghost' })
+
+    const actions = view({ flexDirection: 'row', gap: 8, marginTop: 16 }, [
+      new Button('▶  Play', () => this.playFrom(0), { variant: 'primary' }).root,
+      new Button('+  Add to queue', () => this.enqueue(this.tracks)).root,
+      this.subfoldersButton.root,
+      this.shareButton.root,
+      this.copyKeyButton.root,
+      this.unfollowButton.root,
+      this.clearDriveButton.root
+    ])
+    this._showActions()
 
     const header = view(
-      {
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: 16,
-        paddingVertical: 12,
-        gap: 8
-      },
+      { flexDirection: 'row', alignItems: 'flex-end', padding: 24, paddingBottom: 18, gap: 20 },
       [
-        view({ flex: 1, flexDirection: 'column' }, [this.nowTitle, this.nowSub]),
-        this.time,
-        button('▶  Play', () => this.play(), { backgroundColor: theme.accent }),
-        button('■  Stop', () => this.stop()),
-        button('⏭  Next', () => this.next()),
-        view({ flexDirection: 'row', alignItems: 'center', marginLeft: 8, gap: 6 }, [
-          text('Shuffle', { color: theme.muted, fontSize: 12 }),
-          this.shuffle
+        this.headerCover.root,
+        view({ flex: 1, flexDirection: 'column' }, [
+          this.headerKind,
+          this.headerTitle,
+          this.headerMeta,
+          this.headerHint,
+          actions
         ])
       ]
     )
 
-    // Panels
-    this.foldersList = new List({
-      title: 'Folders',
-      empty: 'No subfolders',
-      onPress: (i) => this.open(join(this.cwd, this.folders[i]))
-    })
-    this.foldersList.addTool(button('↑ Up', () => this.open(dirname(this.cwd))))
-    this.foldersList.addTool(button('~', () => this.open(os.homedir())))
+    const columns = view(
+      { flexDirection: 'row', alignItems: 'center', height: 28, paddingLeft: 4, paddingRight: 44 },
+      [
+        text('#', { color: theme.faint, fontSize: 11, width: 28, textAlign: 'right' }),
+        text('TITLE', { color: theme.faint, fontSize: 11, marginLeft: 12, letterSpacing: 1 }),
+        spacer(),
+        text('TIME', { color: theme.faint, fontSize: 11, letterSpacing: 1 })
+      ]
+    )
 
-    this.tracksList = new List({
-      title: 'Tracks',
-      empty: 'No audio files here',
-      action: { label: '+', onPress: (i) => this.addTracks([this._visibleTracks()[i]]) },
-      onActivate: (i) => this.addTracks([this._visibleTracks()[i]])
+    this.trackList = new List({
+      empty: 'No audio files in this folder.\nOpen a folder on the left, or include subfolders.',
+      action: { title: '+', onPress: (i) => this.enqueue([this.tracks[i]]) },
+      onActivate: (i) => this.playFrom(i)
     })
-    this.tracksList.addTool(button('Add all', () => this.addTracks(this._visibleTracks())))
-    this.tracksList.addTool(button('Search', () => this.search()))
 
+    this.browserMain = view(MAIN_STYLE, [
+      header,
+      view({ paddingHorizontal: 12 }, [columns, divider('horizontal')]),
+      view({ flex: 1, paddingHorizontal: 12, paddingBottom: 8 }, [this.trackList.root])
+    ])
+    this.addPanel = this._buildAddPanel()
+
+    return view({ flex: 1, flexDirection: 'column', backgroundColor: theme.bg }, [
+      this.browserMain,
+      this.addPanel
+    ])
+  }
+
+  // Shown in the middle instead of a folder, to add someone's shared music.
+  // It explains what a key is, since nothing else in the app does.
+  _buildAddPanel() {
+    const step = (n, str) =>
+      view({ flexDirection: 'row', gap: 12, marginTop: n === 1 ? 0 : 10 }, [
+        view(
+          {
+            width: 22,
+            height: 22,
+            borderRadius: 11,
+            backgroundColor: theme.selected,
+            alignItems: 'center',
+            justifyContent: 'center'
+          },
+          [text(String(n), { color: theme.accent, fontSize: 12, fontWeight: 700 })]
+        ),
+        text(str, { color: theme.text, fontSize: 13, flex: 1, marginTop: 3 }, 0)
+      ])
+
+    this.keyInput = new TextInput()
+    this.keyInput.placeholder = 'Paste the key here (⌘V)'
+    this.keyInput.autoCorrect = false
+    this.keyInput.autoCapitalize = 'none'
+    // No macOS focus ring (a square blue outline that ignores the rounded
+    // corners); the border turns to the accent colour while typing instead.
+    this.keyInput.focusRing = false
+    const inputStyle = (focused) => ({
+      height: 40,
+      // The native field draws its text at the top, so the vertical padding
+      // shrinks it to one line and centres it
+      paddingHorizontal: 12,
+      paddingVertical: 11,
+      fontSize: 14,
+      color: theme.text,
+      backgroundColor: theme.surface,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: focused ? theme.accent : theme.border,
+      marginTop: 22
+    })
+    this.keyInput.style = inputStyle(false)
+    this.keyInput.on('focus', () => (this.keyInput.style = inputStyle(true)))
+    this.keyInput.on('blur', () => (this.keyInput.style = inputStyle(false)))
+    this.keyInput.on('change', () => this._checkKey())
+    this.keyInput.on('submit', () => this.submitKey())
+    this.keyFeedback = text('', { fontSize: 12, marginTop: 8 }, 2)
+
+    return view({ ...MAIN_STYLE, display: 'none', alignItems: 'center', padding: 40 }, [
+      view({ width: '100%', maxWidth: 540 }, [
+        label('Shared music'),
+        text("Listen to a friend's music", { fontSize: 26, fontWeight: 800, marginTop: 6 }),
+        text(
+          'Friends who use bmus can share songs with you straight from their computer. ' +
+            'There is no account or server: all you need is their key.',
+          { color: theme.muted, fontSize: 13, marginTop: 10, lineHeight: 19 },
+          0
+        ),
+        view({ backgroundColor: theme.surface, borderRadius: 10, padding: 18, marginTop: 22 }, [
+          step(1, 'Your friend opens bmus, clicks ★ My shared songs and presses Copy my key.'),
+          step(2, 'They send you the key. It is a long code of letters and numbers.'),
+          step(3, 'Paste it below and press Add.')
+        ]),
+        this.keyInput,
+        this.keyFeedback,
+        view({ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 14 }, [
+          new Button('Paste from clipboard', () => this.pasteKey()).root,
+          spacer(),
+          new Button('Cancel', () => this.closeAddPanel(), { variant: 'ghost' }).root,
+          new Button('Add', () => this.submitKey(), { variant: 'primary' }).root
+        ]),
+        text(
+          "Songs load while your friend's computer is on and bmus is open there. " +
+            'Once you have played a song, it stays available to you.',
+          { color: theme.faint, fontSize: 12, marginTop: 26, lineHeight: 17 },
+          0
+        )
+      ])
+    ])
+  }
+
+  _buildNowPlaying() {
+    const coverSize = NOW_PLAYING_WIDTH - 48
+    this.bigCover = new Cover(coverSize, 10)
+    this.npTitle = text('', { fontSize: 17, fontWeight: 700, marginTop: 16 }, 2)
+    this.npArtist = text('', { color: theme.muted, fontSize: 13, marginTop: 4 })
+    this.npAlbum = text('', { color: theme.faint, fontSize: 12, marginTop: 2 })
+
+    this.queueCount = text('', { color: theme.faint, fontSize: 11, marginLeft: 8 })
     this.queueList = new List({
-      title: 'Queue',
-      empty: 'Queue is empty — double-click a track to add it',
-      action: { label: '×', onPress: (i) => this.remove(i) },
+      empty: 'Your queue is empty.\nDouble-click a track to play it, or press + to queue it.',
+      rowHeight: 30,
+      action: { title: '×', onPress: (i) => this.remove(i) },
       onActivate: (i) => this.play(i)
     })
-    this.queueList.addTool(button('Clear', () => this.clear()))
 
-    const foldersPane = view({ width: '26%', minWidth: 180 }, [this.foldersList.root])
-    const body = view({ flex: 1, flexDirection: 'row', gap: 10, padding: 10, paddingTop: 0 }, [
-      foldersPane,
-      view({ flex: 1 }, [this.tracksList.root]),
-      view({ flex: 1 }, [this.queueList.root])
-    ])
-
-    // Command / filter bar
-    this.input = new TextInput()
-    this.input.placeholder = 'Filter tracks… or /add-all, /clear, /search'
-    this.input.style = {
-      flex: 1,
-      height: 28,
-      paddingHorizontal: 8,
-      fontSize: 13,
-      color: theme.text,
-      backgroundColor: theme.panel,
-      borderRadius: 6
-    }
-    this.input.on('change', (value) => {
-      if (value.startsWith('/')) return
-      this.filter = value.trim().toLowerCase()
-      this._renderTracks(true)
-    })
-    this.input.on('submit', (value) => this._command(value))
-
-    this.statusText = text('', { color: theme.muted, fontSize: 12, marginLeft: 10, maxWidth: 360 })
-    const footer = view(
-      { flexDirection: 'row', alignItems: 'center', padding: 10, paddingTop: 0 },
-      [this.input, this.statusText]
-    )
-
-    this.root = view({ flex: 1, flexDirection: 'column', backgroundColor: theme.bg }, [
-      header,
-      view({ height: 3, backgroundColor: theme.header, marginBottom: 10 }, [this.progress]),
-      body,
-      footer
+    return view({ width: NOW_PLAYING_WIDTH, backgroundColor: theme.sidebar }, [
+      view({ padding: 24, paddingBottom: 16 }, [
+        label('Now playing'),
+        view({ height: 14 }),
+        this.bigCover.root,
+        this.npTitle,
+        this.npArtist,
+        this.npAlbum
+      ]),
+      divider('horizontal'),
+      view(
+        {
+          flexDirection: 'row',
+          alignItems: 'center',
+          paddingLeft: 24,
+          paddingRight: 12,
+          height: 40
+        },
+        [
+          label('Up next'),
+          this.queueCount,
+          spacer(),
+          new Button('Clear', () => this.clear(), { variant: 'ghost' }).root
+        ]
+      ),
+      this.queueList.root
     ])
   }
 
-  // --- browsing ---------------------------------------------------------------
+  _buildTransport() {
+    this.miniCover = new Cover(52, 6)
+    this.miniTitle = text('', { fontSize: 13, fontWeight: 600 })
+    this.miniArtist = text('', { color: theme.muted, fontSize: 12, marginTop: 3 })
+
+    this.playButton = new Button('▶', () => this.togglePlay(), {
+      variant: 'primary',
+      size: 15,
+      round: 40
+    })
+    this.shuffleButton = new Button('⇄', () => this.toggleShuffle(), {
+      variant: 'ghost',
+      size: 15,
+      round: 32
+    })
+
+    this.elapsedText = text('0:00', { color: theme.faint, fontSize: 11, width: 40 })
+    this.totalText = text('0:00', {
+      color: theme.faint,
+      fontSize: 11,
+      width: 40,
+      textAlign: 'right'
+    })
+    this.progressFill = view(fillStyle(0))
+
+    const controls = view({ flexDirection: 'row', alignItems: 'center', gap: 14 }, [
+      this.shuffleButton.root,
+      new Button('⏮', () => this.previous(), { variant: 'ghost', size: 15, round: 32 }).root,
+      this.playButton.root,
+      new Button('⏭', () => this.next(), { variant: 'ghost', size: 15, round: 32 }).root,
+      view({ width: 32 }) // balances the shuffle button so play stays centred
+    ])
+
+    const progress = view(
+      { flexDirection: 'row', alignItems: 'center', gap: 8, width: '100%', maxWidth: 560 },
+      [
+        this.elapsedText,
+        view({ flex: 1, height: 4, borderRadius: 2, backgroundColor: theme.raised }, [
+          this.progressFill
+        ]),
+        this.totalText
+      ]
+    )
+
+    this.statusText = text('', { color: theme.faint, fontSize: 12, textAlign: 'right' })
+
+    return view(
+      {
+        flexDirection: 'row',
+        alignItems: 'center',
+        height: 88,
+        paddingHorizontal: 16,
+        backgroundColor: theme.surface
+      },
+      [
+        view({ width: 280, flexDirection: 'row', alignItems: 'center', gap: 12 }, [
+          this.miniCover.root,
+          view({ flex: 1 }, [this.miniTitle, this.miniArtist])
+        ]),
+        view({ flex: 1, alignItems: 'center', gap: 8 }, [controls, progress]),
+        view({ width: 280, alignItems: 'flex-end' }, [this.statusText])
+      ]
+    )
+  }
+
+  // --- library -----------------------------------------------------------------
 
   async open(dir) {
+    const generation = ++this.generation
     this.cwd = dir
-    this.searching = false
-    this.foldersList.setTitle(basename(dir) || dir)
-    this.tracksList.setTitle('Tracks')
 
-    const [folders, tracks] = await Promise.all([listFolders(dir), filterAudioFiles(dir)])
-    if (dir !== this.cwd) return // stale, the user moved on
+    const { folders, tracks, cover } = await listDirectory(dir)
+    if (generation !== this.generation) return
 
+    this.mode = 'folder'
+    this.driveId = null
+    this._showPanel(false)
+    this._showActions()
+    this.driveList.select(-1)
+    this.trackList.empty =
+      'No audio files in this folder.\nOpen a folder on the left, or include subfolders.'
     this.folders = folders
-    this.tracks = tracks
-    this.foldersList.setItems(
-      folders.map((name) => ({ label: `▸  ${name}` })),
+    this.folderCovers.set(dir, cover)
+    this.folderName.text = basename(dir) || dir
+    this.folderPath.text = prettyPath(dir)
+    this.folderList.setItems(
+      folders.map((name) => ({ title: `▸  ${name}` })),
       { resetScroll: true }
     )
-    this._renderTracks(true)
-    this._status(dir)
+
+    if (this.includeSubfolders) return this._loadSubfolders(generation)
+    this._showTracks(tracks, generation)
   }
 
-  async search() {
-    const dir = this.cwd
-    this.searching = true
-    this.tracksList.setTitle('Searching…')
-    const tracks = await searchAudioFiles(dir)
-    if (dir !== this.cwd || !this.searching) return
-    this.tracks = tracks
-    this.tracksList.setTitle(`Search: ${tracks.length} files`)
-    this._renderTracks(true)
+  toggleSubfolders() {
+    this.includeSubfolders = !this.includeSubfolders
+    this.subfoldersButton.setVariant(this.includeSubfolders ? 'active' : 'ghost')
+    this.open(this.cwd)
   }
 
-  _visibleTracks() {
-    if (!this.filter) return this.tracks
-    return this.tracks.filter((t) => join(t.path, t.name).toLowerCase().includes(this.filter))
+  // --- shared drives (dcent-beats) ----------------------------------------------
+
+  async openDrive(id, { quiet = false } = {}) {
+    const info = this.peers.info(id)
+    if (!info) return
+    const generation = quiet ? this.generation : ++this.generation
+    this.mode = 'drive'
+    this.driveId = id
+    this._showActions()
+    this.driveList.select(this.drives.findIndex((d) => d.id === id))
+    this._showPanel(false)
+    this.trackList.empty = info.own
+      ? "You haven't shared any songs yet.\nOpen a folder with MP3s and press Share with friends."
+      : "Looking for your friend's computer…\nThis can take a few seconds."
+    this.headerKind.text = info.own ? 'Your shared music' : 'Shared with you'
+    this.headerTitle.text = driveName(info)
+    this.headerHint.text = info.own
+      ? 'Friends can listen when you send them your key and keep bmus open.'
+      : "Streaming from a friend's computer. Remove stops following it."
+
+    const synced = await this.peers.sync(id)
+    if (generation !== this.generation || this.driveId !== id) return
+    const songs = await this.peers.songs(id)
+    if (generation !== this.generation || this.driveId !== id) return
+    if (!synced && songs.length === 0) {
+      this.trackList.empty =
+        "Your friend's computer isn't reachable right now.\n" +
+        'The songs will appear by themselves once they open bmus.'
+    } else if (!info.own) {
+      this.trackList.empty = "Your friend hasn't shared any songs yet."
+    }
+    if (!info.own && songs.length) {
+      await this.peers.setLabel(id, labelFor(songs))
+      this.headerTitle.text = driveName(this.peers.info(id))
+      this._renderDrives()
+    }
+
+    for (const song of songs) this._rememberRemote(song)
+    this.tracks = songs
+    if (!quiet) this.headerCover.set(null)
+    this._renderHeaderMeta()
+    this.trackList.setItems(
+      songs.map((t, i) => this._trackRow(t, i)),
+      { resetScroll: !quiet, playing: this._indexOfCurrent(songs) }
+    )
+    // Covers come from the network, so they fill in as they arrive
+    await mapLimit(songs.slice(0, METADATA_LIMIT), METADATA_CONCURRENCY, async (t) => {
+      const value = await this._loadInfo(t)
+      if (this.driveId !== id) return
+      if (!this.headerCover.source && value.cover) this.headerCover.set(value.cover)
+    })
   }
 
-  _renderTracks(resetScroll = false) {
+  async openAddPanel() {
+    this._showPanel(true)
+    this.keyInput.value = ''
+    this._checkKey()
+    this.keyInput.focus()
+    // Most people will have just copied the key, so offer it right away
+    const clip = await Clipboard.getString().catch(() => '')
+    const id = Peers.parseKey(clip)
+    if (id && !this.keyInput.value && id !== this._ownKey()) {
+      this.keyInput.value = id
+      this._checkKey('Found a key on your clipboard. Press Add to listen.')
+    }
+  }
+
+  closeAddPanel() {
+    this._showPanel(false)
+  }
+
+  async pasteKey() {
+    const clip = await Clipboard.getString().catch(() => '')
+    if (!clip.trim()) return this._feedback('Your clipboard is empty. Copy the key first.', true)
+    this.keyInput.value = clip.trim()
+    this._checkKey()
+  }
+
+  // Returns the key when the field holds a usable one, and explains when not.
+  _checkKey(ok = 'That looks like a valid key.') {
+    const value = this.keyInput.value.trim()
+    if (!value) {
+      this._feedback('')
+      return null
+    }
+    const id = Peers.parseKey(value)
+    if (!id) {
+      this._feedback(
+        "That doesn't look like a key. A key is a 52 letter code — ask your friend to " +
+          'copy it again with Copy my key.',
+        true
+      )
+      return null
+    }
+    if (id === this._ownKey()) {
+      this._feedback('That is your own key. Your songs are in ★ My shared songs.', true)
+      return null
+    }
+    const known = this.drives.some((d) => d.id === id)
+    this._feedback(known ? 'You already follow this one. Press Add to open it.' : '✓ ' + ok)
+    return id
+  }
+
+  async submitKey() {
+    if (!this.peersReady) return this._feedback('Sharing is unavailable right now.', true)
+    if (!this.keyInput.value.trim()) return this._feedback('Paste a key first.', true)
+    if (!this._checkKey()) return
+    const id = await this.peers.add(this.keyInput.value)
+    this._renderDrives()
+    this._showPanel(false)
+    this.openDrive(id)
+    this._status("Added. Looking for your friend's computer…")
+  }
+
+  _feedback(message, error = false) {
+    this.keyFeedback.text = message
+    this.keyFeedback.style = {
+      color: error ? theme.danger : theme.accent,
+      fontSize: 12,
+      marginTop: 8
+    }
+  }
+
+  _showPanel(visible) {
+    this.addPanel.style = {
+      ...MAIN_STYLE,
+      display: visible ? 'flex' : 'none',
+      alignItems: 'center',
+      padding: 40
+    }
+    this.browserMain.style = { ...MAIN_STYLE, display: visible ? 'none' : 'flex' }
+  }
+
+  _ownKey() {
+    return this.peersReady ? this.peers.ownKey : null
+  }
+
+  async clearDrive() {
+    if (!this.peersReady) return
+    const choice = await Alert.alert(
+      'Clear your drive?',
+      'Every song you shared is removed, for you and for everyone following your drive. ' +
+        'Your key stays the same. People who already downloaded a song keep their copy.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Clear drive', style: 'destructive' }
+      ]
+    )
+    if (choice !== 1) return
+
+    // Take the drive's songs out of the queue first, their files are deleted
+    const own = this.peers.ownKey
     const current = this.player.current
-    const tracks = this._visibleTracks()
-    this.tracksList.setItems(
-      tracks.map((t) => ({
-        label: this.searching ? join(t.path, t.name).slice(this.cwd.length + 1) : t.name,
-        playing: !!current && current.path === t.path && current.name === t.name
-      })),
-      { resetScroll }
+    if (current && current.remote && current.remote.id === own) this.stop()
+    for (let i = this.player.playlist.length - 1; i >= 0; i--) {
+      const t = this.player.playlist[i]
+      if (t.remote && t.remote.id === own) this.player.remove(i)
+    }
+    this._render()
+
+    const songs = await this.peers.clearOwn()
+    this._status(`Removed ${songs} song${songs === 1 ? '' : 's'} from your drive`)
+    if (this.mode === 'drive' && this.driveId === own) this.openDrive(own, { quiet: true })
+  }
+
+  async removeDrive() {
+    if (this.mode !== 'drive') return
+    await this.peers.remove(this.driveId)
+    this._renderDrives()
+    this._status('Drive removed')
+    this.open(this.cwd)
+  }
+
+  copyKey() {
+    if (!this.driveId) return
+    Clipboard.setString(this.driveId)
+    this._status(
+      this.driveId === this._ownKey() ? 'Your key is copied. Send it to a friend.' : 'Key copied'
     )
   }
 
-  // --- queue & playback -------------------------------------------------------
+  async share() {
+    if (!this.peersReady) return this._status('Sharing is unavailable', true)
+    const tracks = this.tracks
+    if (tracks.length === 0) return
+    const result = await this.peers.publish(tracks, (done, total) => {
+      this._status(`Sharing ${done} of ${total}…`)
+    })
+    Clipboard.setString(this.peers.ownKey)
+    const parts = []
+    if (result.shared) parts.push(`Shared ${result.shared}`)
+    if (result.existing) parts.push(`${result.existing} already shared`)
+    if (result.skipped) parts.push(`${result.skipped} skipped (needs MP3 tags)`)
+    this._status(
+      `${parts.join(', ')} · your key is copied, send it to a friend`,
+      result.shared === 0 && result.skipped > 0
+    )
+    this._renderDrives()
+  }
 
-  async addTracks(tracks) {
+  _onDriveUpdate(id) {
+    this._renderDrives()
+    if (this.mode === 'drive' && this.driveId === id) {
+      clearTimeout(this._driveRefresh)
+      this._driveRefresh = setTimeout(() => this.openDrive(id, { quiet: true }), 300)
+    }
+  }
+
+  _renderDrives() {
+    if (!this.peersReady) {
+      this.driveList.empty = 'Sharing is unavailable'
+      this.driveList.setItems([])
+      return
+    }
+    this.drives = this.peers.list()
+    const selected =
+      this.mode === 'drive' ? this.drives.findIndex((d) => d.id === this.driveId) : -1
+    this.driveList.setItems(
+      this.drives.map((d) => ({
+        title: `${d.own ? '★' : '◆'}  ${driveName(d)}`,
+        detail: d.peers ? `${d.peers} peer${d.peers === 1 ? '' : 's'}` : ''
+      }))
+    )
+    this.driveList.select(selected)
+  }
+
+  _showActions() {
+    const drive = this.mode === 'drive'
+    const own = drive && this.peers.info(this.driveId)?.own
+    this.copyKeyButton.title = own ? 'Copy my key' : 'Copy key'
+    this.headerHint.style = {
+      color: theme.faint,
+      fontSize: 12,
+      marginTop: 4,
+      display: drive ? 'flex' : 'none'
+    }
+    this.subfoldersButton.setVisible(!drive)
+    this.shareButton.setVisible(!drive)
+    this.copyKeyButton.setVisible(drive)
+    this.unfollowButton.setVisible(drive && !own)
+    this.clearDriveButton.setVisible(drive && !!own)
+  }
+
+  // Tags of a remote song come with the listing; seed the cache with them so
+  // rows render at once, and fetch the cover in the background.
+  _rememberRemote(song) {
+    const key = join(song.path, song.name)
+    const existing = this.meta.get(key)
+    if (existing) {
+      if (existing.value) existing.value = { ...existing.value, ...song.info }
+      return
+    }
+    const entry = { value: { ...song.info, cover: null }, promise: null }
+    entry.promise = this.peers.cover(song).then(async (cover) => {
+      entry.value = { ...entry.value, cover: await saveCover(cover) }
+      this._scheduleQueueSync()
+      return entry.value
+    })
+    this.meta.set(key, entry)
+  }
+
+  async _loadSubfolders(generation) {
+    this.headerMeta.text = 'Scanning subfolders…'
+    const tracks = await searchAudioFiles(this.cwd)
+    if (generation !== this.generation) return
+    this._showTracks(tracks, generation)
+  }
+
+  _showTracks(tracks, generation) {
+    this.tracks = tracks
+    this.headerKind.text = this.includeSubfolders ? 'Folder + subfolders' : 'Folder'
+    this.headerTitle.text = basename(this.cwd) || this.cwd
+    this.headerCover.set(this.folderCovers.get(this.cwd))
+    this._renderHeaderMeta()
+    this.trackList.setItems(
+      tracks.map((t, i) => this._trackRow(t, i)),
+      { resetScroll: true, playing: this._indexOfCurrent(tracks) }
+    )
+    this._loadTags(tracks, generation)
+  }
+
+  // Read the tags of the folder in the background and fill rows in as they
+  // arrive, so the list shows up at once with file names first.
+  async _loadTags(tracks, generation) {
+    await mapLimit(tracks.slice(0, METADATA_LIMIT), METADATA_CONCURRENCY, async (t, i) => {
+      if (generation !== this.generation) return
+      const info = await this._loadInfo(t)
+      if (generation !== this.generation) return
+      this.trackList.updateItem(i, this._trackRow(t, i))
+      if (!this.headerCover.source && info.cover) this.headerCover.set(info.cover)
+    })
+    if (generation === this.generation) this._renderHeaderMeta()
+  }
+
+  _renderHeaderMeta() {
+    const n = this.tracks.length
+    const parts = [`${n} ${this.mode === 'drive' ? 'song' : 'track'}${n === 1 ? '' : 's'}`]
+    const seconds = this.tracks.reduce((sum, t) => sum + (this._info(t).duration || 0), 0)
+    if (seconds > 0) parts.push(formatLong(seconds))
+    const artists = new Set(this.tracks.map((t) => this._info(t).artist).filter(Boolean))
+    if (artists.size === 1) parts.unshift([...artists][0])
+    if (this.mode === 'drive') {
+      const info = this.peers.info(this.driveId)
+      if (info && !info.own) parts.push(`${info.peers} peer${info.peers === 1 ? '' : 's'}`)
+    }
+    this.headerMeta.text = parts.join('  ·  ')
+  }
+
+  _trackRow(t, i) {
+    const info = this._info(t)
+    const nested = this.includeSubfolders && !t.remote
+    const sub = info.artist || (nested ? relative(this.cwd, t.path) : '')
+    return {
+      prefix: String(i + 1),
+      title: info.title,
+      sub,
+      detail: info.duration ? formatDuration(info.duration) : ''
+    }
+  }
+
+  // --- metadata ----------------------------------------------------------------
+
+  _info(t) {
+    const cached = this.meta.get(join(t.path, t.name))
+    if (cached && cached.value) return cached.value
+    return {
+      title: stripExtension(t.name),
+      artist: '',
+      album: '',
+      duration: 0,
+      cover: this.folderCovers.get(t.path) || null
+    }
+  }
+
+  _loadInfo(t) {
+    const key = join(t.path, t.name)
+    let entry = this.meta.get(key)
+    if (!entry) {
+      entry = { value: null, promise: null }
+      entry.promise = readInfo(t, this.folderCovers.get(t.path)).then((value) => {
+        entry.value = value
+        this._scheduleQueueSync()
+        return value
+      })
+      this.meta.set(key, entry)
+    }
+    return entry.promise
+  }
+
+  // --- playback ------------------------------------------------------------------
+
+  // Replace the queue with the listed tracks and start at `index`, the way
+  // double-clicking a song in an album works in most players.
+  playFrom(index) {
+    if (this.tracks.length === 0) return
+    this.player.clear()
+    for (const t of this.tracks) {
+      this.player.add(t)
+      this._loadInfo(t)
+    }
+    this.play(index)
+  }
+
+  enqueue(tracks) {
     tracks = tracks.filter(Boolean)
     if (tracks.length === 0) return
-    if (tracks.length > 1) this._status(`Reading ${tracks.length} tracks…`)
-    const entries = await mapLimit(tracks, METADATA_CONCURRENCY, async (t) => ({
-      ...t,
-      metadata: await readTrackMetadata(t)
-    }))
-    for (const e of entries) this.player.add(e)
-    this._status(`Added ${entries.length} track${entries.length === 1 ? '' : 's'}`)
-    this._refresh()
+    for (const t of tracks) {
+      this.player.add(t)
+      this._loadInfo(t)
+    }
+    this._status(
+      tracks.length === 1
+        ? `Added “${this._info(tracks[0]).title}”`
+        : `Added ${tracks.length} tracks`
+    )
+    this._render()
   }
 
   play(index) {
-    const queue = this.player.playlist
-    if (queue.length === 0) return this._status('The queue is empty')
-    if (index === undefined) {
-      index = this.queueList.selected >= 0 ? this.queueList.selected : this.player.currentIndex
-      if (index < 0) index = 0
-    }
+    if (this.player.playlist.length === 0) return this._status('The queue is empty')
+    return this._start(index)
+  }
+
+  // Every way of starting a track ends here. Songs from a shared drive are
+  // downloaded first, since miniaudio plays files.
+  async _start(index) {
+    const track = this.player.playlist[index]
+    if (!track) return
+    const token = ++this.playToken
     this.elapsed = 0
     this.playing = true
-    this.player.play(index)
-    this._refresh()
+
+    if (track.remote) {
+      this.player.stop()
+      this.player.currentIndex = index
+      this.loading = true
+      this._render()
+      this._status(`Downloading “${this._info(track).title}”…`)
+      try {
+        await this.peers.fetch(track)
+      } catch (e) {
+        if (token !== this.playToken) return
+        this.loading = false
+        this.playing = false
+        this._render()
+        return this._status(e.message, true)
+      }
+      if (token !== this.playToken) return // the user picked something else meanwhile
+      this.loading = false
+      this.elapsed = 0
+      this._status('')
+    }
+
+    // The queue may have changed while downloading
+    const at = this.player.playlist.indexOf(track)
+    if (at === -1) {
+      this.playing = false
+      return this._render()
+    }
+    this.player.play(at)
+    this._render()
+  }
+
+  togglePlay() {
+    if (this.playing) return this.stop()
+    const selected = this.queueList.selected
+    const current = this.player.currentIndex
+    this.play(selected >= 0 ? selected : Math.max(current, 0))
   }
 
   stop() {
+    this.playToken++
+    this.loading = false
     this.playing = false
     this.elapsed = 0
     this.player.stop()
-    this._refresh()
+    this._render()
   }
 
   next() {
     if (this.player.playlist.length === 0) return
-    this.elapsed = 0
-    this.playing = true
-    this.player.next()
-    this._refresh()
+    this._start(this.player.nextIndex())
+  }
+
+  // Restart the track when it is past the first seconds, like most players.
+  previous() {
+    const { playlist, currentIndex } = this.player
+    if (playlist.length === 0) return
+    if (this.elapsed > 3 || currentIndex <= 0) return this.play(Math.max(currentIndex, 0))
+    this.play(currentIndex - 1)
+  }
+
+  toggleShuffle() {
+    const on = this.player.toggleRandom()
+    this.shuffleButton.setVariant(on ? 'active' : 'ghost')
+    this._status(on ? 'Shuffle on' : 'Shuffle off')
   }
 
   remove(index) {
-    const wasCurrent = index === this.player.currentIndex
+    if (index === this.player.currentIndex) this.playing = false
     this.player.remove(index)
-    if (wasCurrent) this.playing = false
-    this._refresh()
+    this._render()
   }
 
   clear() {
+    this.playToken++
+    this.loading = false
     this.player.clear()
     this.playing = false
     this.elapsed = 0
-    this._refresh()
+    this._render()
   }
 
   _onTrackEnded() {
-    this.elapsed = 0
-    this.player.next()
-    this._refresh()
+    this.next()
   }
 
-  _command(value) {
-    const command = value.trim().replace(/^\//, '').split(' ')[0]
-    const commands = {
-      'add-all': () => this.addTracks(this._visibleTracks()),
-      clear: () => this.clear(),
-      search: () => this.search()
-    }
-    if (!value.startsWith('/')) return // plain text is a filter
-    const fn = commands[command]
-    if (!fn) return this._status(`Unknown command: ${command}`, true)
-    this.input.value = ''
-    this.filter = ''
-    fn()
-  }
+  // --- rendering -----------------------------------------------------------------
 
-  // --- rendering ----------------------------------------------------------------
+  _render() {
+    const { playlist, currentIndex } = this.player
+    if (!this.player.current) this.playing = false
 
-  _refresh() {
-    const current = this.player.current
-    if (!current) this.playing = false
-
-    this.queueList.setTitle(`Queue (${this.player.playlist.length})`)
+    this.queueCount.text = playlist.length ? String(playlist.length) : ''
     this.queueList.setItems(
-      this.player.playlist.map((t, i) => {
-        const { label, duration } = describe(t)
-        return {
-          label: i === this.player.currentIndex ? `♪  ${label}` : label,
-          detail: duration,
-          playing: i === this.player.currentIndex
-        }
-      })
+      playlist.map((t, i) => this._queueRow(t, i)),
+      { playing: currentIndex }
     )
-    this._renderTracks()
+    this.trackList.setPlaying(this._indexOfCurrent(this.tracks))
+    this.playButton.title = this.playing ? '■' : '▶'
+    this._renderNowPlaying()
+    this._renderProgress()
+  }
 
-    if (current) {
-      const common = current.metadata?.common || {}
-      this.nowTitle.text = common.title || current.name
-      this.nowSub.text = [common.artist, common.album].filter(Boolean).join(' — ') || current.path
-    } else {
-      this.nowTitle.text = 'Nothing playing'
-      this.nowSub.text = 'Add tracks to the queue and press play'
+  _queueRow(t, i) {
+    const info = this._info(t)
+    return {
+      prefix: String(i + 1),
+      title: info.title,
+      detail: info.duration ? formatDuration(info.duration) : ''
     }
-    this._renderTime()
+  }
+
+  // Tags load after tracks are queued; update the rows in place once they do.
+  _scheduleQueueSync() {
+    if (this._queueSync) return
+    this._queueSync = setTimeout(() => {
+      this._queueSync = null
+      this.player.playlist.forEach((t, i) => this.queueList.updateItem(i, this._queueRow(t, i)))
+      this._renderNowPlaying()
+    }, 100)
+  }
+
+  _renderNowPlaying() {
+    const current = this.player.current
+    if (!current) {
+      this.bigCover.set(null)
+      this.miniCover.set(null)
+      this.npTitle.text = 'Nothing playing'
+      this.npArtist.text = 'Pick a folder and press Play'
+      this.npAlbum.text = ''
+      this.miniTitle.text = 'Not playing'
+      this.miniArtist.text = ''
+      return
+    }
+    const info = this._info(current)
+    this.bigCover.set(info.cover)
+    this.miniCover.set(info.cover)
+    this.npTitle.text = info.title
+    this.npArtist.text = info.artist || 'Unknown artist'
+    const source = current.remote ? 'From a shared drive' : prettyPath(current.path)
+    this.npAlbum.text = info.album || source
+    this.miniTitle.text = info.title
+    this.miniArtist.text = this.loading
+      ? 'Downloading…'
+      : info.artist || (current.remote ? 'Shared drive' : basename(current.path))
   }
 
   _tick() {
-    if (!this.playing) return
+    if (!this.playing || this.loading) return
     this.elapsed++
-    this._renderTime()
+    this._renderProgress()
   }
 
-  _renderTime() {
-    const duration = this.player.current?.metadata?.format?.duration
-    const elapsed = formatDuration(this.elapsed)
-    if (Number.isFinite(duration) && duration > 0) {
-      this.time.text = `${elapsed} / ${formatDuration(duration)}`
-      const pct = Math.min(100, (this.elapsed / duration) * 100)
-      this.progress.style = {
-        height: 3,
-        width: `${this.playing ? pct : 0}%`,
-        backgroundColor: theme.accent
-      }
-    } else {
-      this.time.text = this.playing ? elapsed : '0:00'
-    }
+  _renderProgress() {
+    const current = this.player.current
+    const duration = current ? this._info(current).duration : 0
+    const elapsed = this.playing ? this.elapsed : 0
+    this.elapsedText.text = formatDuration(duration ? Math.min(elapsed, duration) : elapsed)
+    this.totalText.text = duration ? formatDuration(duration) : '–:––'
+    this.progressFill.style = fillStyle(duration ? (elapsed / duration) * 100 : 0)
   }
 
-  _status(msg, error = false) {
-    this.statusText.text = msg
+  _indexOfCurrent(tracks) {
+    const current = this.player.current
+    if (!current) return -1
+    return tracks.findIndex((t) => t.path === current.path && t.name === current.name)
+  }
+
+  _status(message, error = false) {
+    clearTimeout(this._statusTimer)
+    this.statusText.text = message
     this.statusText.style = {
       color: error ? theme.danger : theme.muted,
       fontSize: 12,
-      marginLeft: 10,
-      maxWidth: 360
+      textAlign: 'right'
     }
+    this._statusTimer = setTimeout(() => {
+      this.statusText.text = ''
+    }, STATUS_MS)
   }
 }
 
-function describe(track) {
-  const common = track.metadata?.common || {}
-  const format = track.metadata?.format || {}
-  const title = common.title || track.name
+async function readInfo(t, folderCover) {
+  const metadata = await readTrackMetadata(t)
+  const common = metadata?.common || {}
+  const duration = metadata?.format?.duration
   return {
-    label: common.artist ? `${common.artist} - ${title}` : title,
-    duration: Number.isFinite(format.duration) ? formatDuration(format.duration) : ''
+    title: clean(common.title) || stripExtension(t.name),
+    artist: clean(common.artist),
+    album: clean(common.album),
+    duration: Number.isFinite(duration) ? duration : 0,
+    // The embedded picture is written to disk and dropped, so the cache stays small
+    cover: (await saveCover(common.picture)) || folderCover || null
   }
 }
 
-async function listFolders(dir) {
-  try {
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true })
-    return entries
-      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
-      .map((e) => e.name)
-      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-  } catch {
-    return []
+function clean(value) {
+  return typeof value === 'string' ? value.replace(/\0/g, '').trim() : ''
+}
+
+function divider(direction) {
+  return view(
+    direction === 'vertical'
+      ? { width: 1, backgroundColor: theme.border }
+      : { height: 1, backgroundColor: theme.border }
+  )
+}
+
+function fillStyle(percent) {
+  const width = Math.max(0, Math.min(100, percent))
+  return { width: `${width}%`, height: 4, borderRadius: 2, backgroundColor: theme.accent }
+}
+
+function formatLong(seconds) {
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes} min`
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
+}
+
+// Drives have no names in dcent-beats, so show a short form of the key
+function driveName({ id, own, label }) {
+  if (own) return 'My shared songs'
+  return label || `Shared music ${id.slice(0, 6)}`
+}
+
+// Name a followed drive after what's in it: its main artist, or two of them
+function labelFor(songs) {
+  const counts = new Map()
+  for (const s of songs) {
+    if (s.info.artist) counts.set(s.info.artist, (counts.get(s.info.artist) || 0) + 1)
   }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([a]) => a)
+  if (top.length === 0) return null
+  return top.length === 1 ? top[0] : `${top[0]}, ${top[1]}${top.length > 2 ? '…' : ''}`
+}
+
+function storageDir() {
+  const platform = os.platform()
+  if (platform === 'win32') return join(HOME, 'AppData', 'Roaming', 'bmus-gui')
+  if (platform === 'linux') return join(HOME, '.config', 'bmus-gui')
+  return join(HOME, 'Library', 'Application Support', 'bmus-gui')
+}
+
+function prettyPath(dir) {
+  return dir === HOME || dir.startsWith(HOME + '/') ? '~' + dir.slice(HOME.length) : dir
+}
+
+async function exists(path) {
+  try {
+    await fs.promises.stat(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// AppKit delivers ⌘V, ⌘C and ⌘Q through the menu bar, and bare-native does not
+// install one, so text fields can't paste without it
+if (os.platform() === 'darwin') {
+  const Application = require('bare-app-kit/application')
+  const defaultMenu = require('bare-app-kit/default-menu')
+  Application.mainMenu = defaultMenu('bmus')
 }
 
 const app = new App()
-const window = new Window(1100, 680)
+const window = new Window(1240, 780)
+if (window.native && 'title' in window.native) window.native.title = 'bmus'
 window.content(app.root).show()
 
 // AppKit quits when the last window closes; make sure audio stops with it.
 if (window.native && typeof window.native.on === 'function') {
-  window.native.on('willClose', () => app.player.stop())
+  window.native.on('willClose', () => {
+    app.player.stop()
+    app.peers.close().catch(() => {})
+  })
 }
 
 app.start()

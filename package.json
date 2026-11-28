@@ -4,18 +4,24 @@
   "description": "Native desktop music player built on bare-native",
   "main": "index.js",
   "scripts": {
-    "make": "bare-build --base . --name bmus --runtime bare-native/runtime --host $(node -p \"process.platform+'-'+process.arch\") --out out index.js",
+    "make": "bare-build --base . --name bmus --icon assets/icon.png --runtime bare-native/runtime --host $(node -p \"process.platform+'-'+process.arch\") --out out index.js",
     "format": "prettier --write . && lunte --fix .",
-    "lint": "prettier --check . && lunte"
+    "lint": "prettier --check . && lunte",
+    "start": "npm run make && ./out/bmus.app/Contents/MacOS/bmus"
   },
   "license": "MIT",
   "dependencies": {
+    "bare-app-kit": "^0.3.6",
     "bare-fs": "^4.8.7",
     "bare-miniaudio": "^1.0.10",
     "bare-native": "^0.3.8",
     "bare-os": "^3.9.4",
     "bare-path": "^3.1.3",
+    "corestore": "^7.16.1",
     "dcent-beats": "^3.0.0-alpha.4",
+    "hypercore-id-encoding": "^1.3.0",
+    "hyperdrive": "^13.3.4",
+    "hyperswarm": "^4.17.2",
     "ready-resource": "^1.2.0"
   },
   "devDependencies": {
