@@ -1,11 +1,11 @@
-// bmus-gui: a native desktop music player built on bare-native.
-// Build with: npm run make
 const fs = require('bare-fs')
 const os = require('bare-os')
-const { join, dirname, basename, relative } = require('bare-path')
+onst { join, dirname, basename, relative } = require('bare-path')
 const { Window, Clipboard, Alert, TextInput } = require('bare-native')
 const Player = require('./lib/player.js')
 const Peers = require('./lib/peers.js')
+const Updates = require('./lib/updates.js')
+const pkg = require('./package.json')
 const { saveCover } = require('./lib/covers.js')
 const {
   listDirectory,
@@ -28,7 +28,7 @@ const {
 } = require('./lib/native-ui.js')
 
 const METADATA_CONCURRENCY = 4
-const METADATA_LIMIT = 300 // tracks per folder whose tags are read up front
+const METADATA_LIMIT = 300
 const SIDEBAR_WIDTH = 240
 const NOW_PLAYING_WIDTH = 300
 const STATUS_MS = 4000
@@ -97,6 +97,7 @@ class App {
       await this.peers.ready()
       this.peersReady = true
       this.peers.on('update', (id) => this._onDriveUpdate(id))
+      this._startUpdates()
     } catch (e) {
       this._status('Sharing unavailable — is bmus already running?', true)
     }
@@ -385,6 +386,7 @@ class App {
     )
 
     this.statusText = text('', { color: theme.faint, fontSize: 12, textAlign: 'right' })
+    this.updateText = text('', { color: theme.faint, fontSize: 12, textAlign: 'right' })
 
     return view(
       {
@@ -400,7 +402,7 @@ class App {
           view({ flex: 1 }, [this.miniTitle, this.miniArtist])
         ]),
         view({ flex: 1, alignItems: 'center', gap: 8 }, [controls, progress]),
-        view({ width: 280, alignItems: 'flex-end' }, [this.statusText])
+        view({ width: 280, alignItems: 'flex-end', gap: 4 }, [this.updateText, this.statusText])
       ]
     )
   }
@@ -638,6 +640,46 @@ class App {
       result.shared === 0 && result.skipped > 0
     )
     this._renderDrives()
+  }
+
+  // --- self updates ------------------------------------------------------------
+
+  // Updates come over the same swarm and storage as shared music, so they
+  // start once that is up. They install themselves and apply on the next
+  // launch. Without an upgrade link in package.json, or when running from
+  // out/, this does nothing.
+  async _startUpdates() {
+    this.updates = new Updates({
+      dir: storageDir(),
+      store: this.peers.store,
+      swarm: this.peers.swarm,
+      pkg
+    })
+    this.updates.on('change', () => this._renderUpdate())
+    try {
+      await this.updates.ready()
+    } catch {
+      this.updates = null
+    }
+  }
+
+  async _shutdown() {
+    this.player.stop()
+    if (this.updates) await this.updates.close().catch(() => {})
+    await this.peers.close().catch(() => {})
+  }
+
+  _renderUpdate() {
+    const { state, progress, nextVersion } = this.updates
+    if (state === 'downloading') {
+      const pct = progress === null ? '' : ` ${Math.round(progress * 100)}%`
+      this.updateText.text = `Downloading update…${pct}`
+    } else if (state === 'installed') {
+      const version = nextVersion ? `Version ${nextVersion}` : 'An update'
+      this.updateText.text = `${version} opens next time you start bmus`
+    } else {
+      this.updateText.text = ''
+    }
   }
 
   _onDriveUpdate(id) {
@@ -1104,7 +1146,7 @@ window.content(app.root).show()
 if (window.native && typeof window.native.on === 'function') {
   window.native.on('willClose', () => {
     app.player.stop()
-    app.peers.close().catch(() => {})
+    app._shutdown()
   })
 }
 

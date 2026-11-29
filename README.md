@@ -9,7 +9,7 @@ npm install
 npm start
 ```
 
-`npm start` builds the app and runs it from the terminal, so its logs and errors show up there. `npm run make` only builds it, to `out/bmus.app`.
+`npm start` builds the app and runs it from the terminal, so its logs and errors show up there. `npm run make` only builds it, to `out/bmus-<platform>-<arch>/bmus.app`.
 
 The app can't be run with `bare index.js`: bare-native needs its own runtime, which provides the native UI and the macOS event loop, and that runtime only loads an app bundled by bare-build. Plain `bare` fails with `symbol not found … _bare_native_…`.
 
@@ -43,6 +43,21 @@ bmus-gui reads and publishes [dcent-beats](https://gitlab.com/HDegroote/dcent-be
 Your drive is only reachable while bmus-gui is running, and a followed drive is only playable while someone who has it is online. Followed drives, downloads and your own drive are kept in `~/Library/Application Support/bmus-gui` (`~/.config/bmus-gui` on Linux).
 
 dcent-beats needs a title, an artist and a year in a song's tags, and the embedded cover (if any) must be a JPEG of at most 1 MB. Files that don't meet that are skipped and reported. Only the name of a song's folder is published with it, not its full path.
+
+## Updates
+
+bmus-gui updates itself peer-to-peer with [`pear-runtime-updater`](https://github.com/holepunchto/pear-runtime-updater), the same way bmus does. Each release is published to a Hyperdrive, and the `upgrade` link in `package.json` points to it. When the app finds a newer version there, it downloads it from peers in the background and swaps it in for the installed `bmus.app`. The bottom bar shows the progress, and the new version is what opens the next time you start bmus. Nothing is restarted for you.
+
+Updates only run in an installed app (e.g. in `/Applications`) whose `package.json` has an `upgrade` link. Builds run from `out/` with `npm start` never update.
+
+### Releasing
+
+`.github/workflows/build.yml` builds, signs and notarizes `bmus.app` for macOS (arm64, and optionally Intel) with `holepunchto/actions/make-pear-app`. `scripts/build-stage-artifact.sh` lays the apps out as `by-arch/<platform>-<arch>/app/bmus.app` next to `package.json`, and `holepunchto/actions/pear-ci` stages that into the `bmus-gui` drive.
+
+1. Add the same secrets as bmus to the repository's `release` environment: `PEAR_PRIMARY_KEY` and the `MACOS_*` signing and notarization secrets.
+2. Bump `version` in `package.json`, then run the workflow with **run-stage** enabled.
+3. After the first stage, set `upgrade` in `package.json` to the drive's `pear://` link (its key is recorded in `ci/snapshot.json`). Apps released before the link was set can't update, so ship that version before relying on updates.
+4. Keep the release drive seeded, like bmus's, so apps can find the update.
 
 ## License
 

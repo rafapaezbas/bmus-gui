@@ -1,0 +1,120 @@
+name: Build bmus-gui
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-macos:
+        type: boolean
+        default: true
+      run-macos-intel:
+        type: boolean
+        default: false
+      run-stage:
+        type: boolean
+        default: false
+      stage-dry-run:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build-macos:
+    if: ${{ inputs.run-macos }}
+    runs-on: macos-latest
+    environment: release
+    timeout-minutes: 30
+    steps:
+      - name: Checkout bmus-gui
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        uses: holepunchto/actions/node-base-extended@v1
+        with:
+          clean-install: true
+          version: 24
+          node-auth-token: ${{ github.token }}
+
+      - name: Build macos
+        uses: holepunchto/actions/make-pear-app@v1
+        with:
+          channel: bmus-gui
+          macos_app: bmus-gui-darwin-arm64.zip
+          macos_development_certificate_base64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          macos_development_password: ${{ secrets.MACOS_P12_PASSWORD }}
+          macos_codesign_identity: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          macos_notarization_method: apple_id_password
+          macos_apple_id: ${{ secrets.MACOS_APPLE_ID }}
+          macos_apple_password: ${{ secrets.MACOS_APPLE_PASSWORD }}
+          macos_apple_team_id: ${{ secrets.MACOS_APPLE_TEAM_ID }}
+
+  build-macos-x64:
+    if: ${{ inputs.run-macos-intel }}
+    runs-on: macos-26-intel
+    environment: release
+    timeout-minutes: 30
+    steps:
+      - name: Checkout bmus-gui
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        uses: holepunchto/actions/node-base-extended@v1
+        with:
+          clean-install: true
+          version: 24
+          node-auth-token: ${{ github.token }}
+
+      - name: Build macos x64
+        uses: holepunchto/actions/make-pear-app@v1
+        with:
+          channel: bmus-gui
+          macos_app: bmus-gui-darwin-x64.zip
+          macos_development_certificate_base64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          macos_development_password: ${{ secrets.MACOS_P12_PASSWORD }}
+          macos_codesign_identity: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          macos_notarization_method: apple_id_password
+          macos_apple_id: ${{ secrets.MACOS_APPLE_ID }}
+          macos_apple_password: ${{ secrets.MACOS_APPLE_PASSWORD }}
+          macos_apple_team_id: ${{ secrets.MACOS_APPLE_TEAM_ID }}
+
+  stage:
+    needs: [build-macos, build-macos-x64]
+    if: >-
+      ${{ always()
+        && !cancelled()
+        && inputs.run-stage
+        && (!inputs.run-macos || needs.build-macos.result == 'success')
+        && (!inputs.run-macos-intel || needs.build-macos-x64.result == 'success')
+        && (inputs.run-macos || inputs.run-macos-intel) }}
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: read
+      actions: read
+    runs-on: macos-latest
+    environment: release
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: out/artifacts
+
+      - name: Build stage artifact
+        env:
+          PACKAGE_JSON_PATH: package.json
+        run: ./scripts/build-stage-artifact.sh out/artifacts out/bmus-gui-stage
+
+      - name: Stage with pear-ci
+        uses: holepunchto/actions/pear-ci@3ff649db70c90ceb33f6fb3f4132e74f0a97f3a7
+        with:
+          namespace: bmus-gui
+          primary-key: ${{ secrets.PEAR_PRIMARY_KEY }}
+          target: ./out/bmus-gui-stage
+          dry-run: ${{ inputs.stage-dry-run }}
+          github-token: ${{ github.token }}
