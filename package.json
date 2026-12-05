@@ -9,7 +9,7 @@
     "lint": "prettier --check . && lunte",
     "start": "node scripts/make.js && ./out/dcentbeats-$(node -p \"process.platform+'-'+process.arch\")/dcentBeats.app/Contents/MacOS/dcentBeats"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "bare-app-kit": "^0.3.6",
     "bare-fs": "^4.8.7",

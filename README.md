@@ -52,4 +52,4 @@ Updates only run in an installed app (e.g. in `/Applications`) whose `package.js
 
 ## License
 
-MIT
+Apache-2.0
