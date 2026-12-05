@@ -102,7 +102,7 @@ class App {
       this.peers.on('update', (id) => this._onDriveUpdate(id))
       this._startUpdates()
     } catch (e) {
-      this._status('Sharing unavailable — is bmus already running?', true)
+      this._status('Sharing unavailable — is dcentBeats already running?', true)
     }
     this._renderDrives()
   }
@@ -251,13 +251,16 @@ class App {
         label('Shared music'),
         text("Listen to a friend's music", { fontSize: 26, fontWeight: 800, marginTop: 6 }),
         text(
-          'Friends who use bmus can share songs with you straight from their computer. ' +
+          'Friends who use dcentBeats can share songs with you straight from their computer. ' +
             'There is no account or server: all you need is their key.',
           { color: theme.muted, fontSize: 13, marginTop: 10, lineHeight: 19 },
           0
         ),
         view({ backgroundColor: theme.surface, borderRadius: 10, padding: 18, marginTop: 22 }, [
-          step(1, 'Your friend opens bmus, clicks ★ My shared songs and presses Copy my key.'),
+          step(
+            1,
+            'Your friend opens dcentBeats, clicks ★ My shared songs and presses Copy my key.'
+          ),
           step(2, 'They send you the key. It is a long code of letters and numbers.'),
           step(3, 'Paste it below and press Add.')
         ]),
@@ -270,7 +273,7 @@ class App {
           new Button('Add', () => this.submitKey(), { variant: 'primary' }).root
         ]),
         text(
-          "Songs load while your friend's computer is on and bmus is open there. " +
+          "Songs load while your friend's computer is on and dcentBeats is open there. " +
             'Once you have played a song, it stays available to you.',
           { color: theme.faint, fontSize: 12, marginTop: 26, lineHeight: 17 },
           0
@@ -319,7 +322,7 @@ class App {
         fieldLabel('Blind peer key'),
         this.blindPeerInput,
         hint(
-          'A blind peer keeps a copy of your drive, so friends can listen while bmus is ' +
+          'A blind peer keeps a copy of your drive, so friends can listen while dcentBeats is ' +
             'closed. Friends who follow you connect to it too.'
         ),
         this.settingsFeedback,
@@ -491,7 +494,7 @@ class App {
     this.headerTitle.text = driveName(info)
     if (!quiet) this.headerCover.set(info.image)
     this.headerHint.text = info.own
-      ? 'Friends can listen when you send them your key and keep bmus open.'
+      ? 'Friends can listen when you send them your key and keep dcentBeats open.'
       : "Streaming from a friend's computer. Remove stops following it."
 
     const synced = await this.peers.sync(id)
@@ -501,7 +504,7 @@ class App {
     if (!synced && songs.length === 0) {
       this.trackList.empty =
         "Your friend's computer isn't reachable right now.\n" +
-        'The songs will appear by themselves once they open bmus.'
+        'The songs will appear by themselves once they open dcentBeats.'
     } else if (!info.own) {
       this.trackList.empty = "Your friend hasn't shared any songs yet."
     }
@@ -764,7 +767,7 @@ class App {
       this.updateText.text = `Downloading update…${pct}`
     } else if (state === 'installed') {
       const version = nextVersion ? `Version ${nextVersion}` : 'An update'
-      this.updateText.text = `${version} opens next time you start bmus`
+      this.updateText.text = `${version} opens next time you start dcentBeats`
     } else {
       this.updateText.text = ''
     }
@@ -1219,9 +1222,9 @@ function labelFor(songs) {
 
 function storageDir() {
   const platform = os.platform()
-  if (platform === 'win32') return join(HOME, 'AppData', 'Roaming', 'bmus-gui')
-  if (platform === 'linux') return join(HOME, '.config', 'bmus-gui')
-  return join(HOME, 'Library', 'Application Support', 'bmus-gui')
+  if (platform === 'win32') return join(HOME, 'AppData', 'Roaming', 'dcentbeats')
+  if (platform === 'linux') return join(HOME, '.config', 'dcentbeats')
+  return join(HOME, 'Library', 'Application Support', 'dcentbeats')
 }
 
 function prettyPath(dir) {
@@ -1240,12 +1243,12 @@ async function exists(path) {
 if (os.platform() === 'darwin') {
   const Application = require('bare-app-kit/application')
   const defaultMenu = require('bare-app-kit/default-menu')
-  Application.mainMenu = defaultMenu('bmus')
+  Application.mainMenu = defaultMenu('dcentBeats')
 }
 
 const app = new App()
 const window = new Window(1240, 780)
-if (window.native && 'title' in window.native) window.native.title = 'bmus'
+if (window.native && 'title' in window.native) window.native.title = 'dcentBeats'
 window.content(app.root).show()
 
 if (window.native && typeof window.native.on === 'function') {

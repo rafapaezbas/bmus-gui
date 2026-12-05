@@ -1,4 +1,4 @@
-// Builds bmus.app for this machine, or for $HOST, into out/bmus-<host>/.
+// Builds dcentBeats.app for this machine, or for $HOST, into out/dcentbeats-<host>/.
 // In CI (holepunchto/actions/make-pear-app) the signing identity and the
 // notarization profile come from the environment, and the action zips
 // out/*-darwin-*/*.app for the release.
@@ -23,8 +23,8 @@ function run(cmd, args) {
 
 async function make() {
   const host = env.HOST || `${platform}-${arch}`
-  const out = path.join('out', `bmus-${host}`)
-  const app = path.join(out, 'bmus.app')
+  const out = path.join('out', `dcentbeats-${host}`)
+  const app = path.join(out, 'dcentBeats.app')
 
   const flags = []
   const sign = !!(env.MAC_CODESIGN_IDENTITY || env.KEYCHAIN_PROFILE)
@@ -39,15 +39,15 @@ async function make() {
   }
 
   await fsp.rm(out, { recursive: true, force: true })
-  console.log(`Building bmus.app for ${host}${sign ? ' (signed)' : ''}`)
+  console.log(`Building dcentBeats.app for ${host}${sign ? ' (signed)' : ''}`)
   await run('npx', [
     'bare-build',
     '--base',
     '.',
     '--name',
-    'bmus',
+    'dcentBeats',
     '--identifier',
-    'to.holepunch.bmus-gui',
+    'to.holepunch.dcentbeats',
     '--description',
     'Native desktop music player',
     '--icon',
@@ -65,9 +65,9 @@ async function make() {
   // Notarize the whole bundle and staple the ticket to it, so it opens
   // without a Gatekeeper warning even offline
   if (sign && env.KEYCHAIN_PROFILE && platform === 'darwin') {
-    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'bmus-notarize-'))
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'dcentbeats-notarize-'))
     try {
-      const zip = path.join(tmp, 'bmus.zip')
+      const zip = path.join(tmp, 'dcentbeats.zip')
       await run('ditto', ['-c', '-k', '--keepParent', app, zip])
       console.log('Notarizing…')
       await run('xcrun', [

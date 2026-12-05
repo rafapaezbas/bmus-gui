@@ -1,5 +1,5 @@
 {
-  "name": "bmus-gui",
+  "name": "dcentbeats",
   "version": "0.0.1",
   "description": "Native desktop music player built on bare-native",
   "main": "index.js",
@@ -7,7 +7,7 @@
     "make": "node scripts/make.js",
     "format": "prettier --write . && lunte --fix .",
     "lint": "prettier --check . && lunte",
-    "start": "node scripts/make.js && ./out/bmus-$(node -p \"process.platform+'-'+process.arch\")/bmus.app/Contents/MacOS/bmus"
+    "start": "node scripts/make.js && ./out/dcentbeats-$(node -p \"process.platform+'-'+process.arch\")/dcentBeats.app/Contents/MacOS/dcentBeats"
   },
   "license": "MIT",
   "dependencies": {
