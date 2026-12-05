@@ -1,6 +1,6 @@
 const fs = require('bare-fs')
 const os = require('bare-os')
-onst { join, dirname, basename, relative } = require('bare-path')
+const { join, dirname, basename, relative } = require('bare-path')
 const { Window, Clipboard, Alert, TextInput } = require('bare-native')
 const Player = require('./lib/player.js')
 const Peers = require('./lib/peers.js')
@@ -59,7 +59,6 @@ class App {
     this.driveId = null
     this.drives = [] // sidebar rows, from peers.list()
     this.peers = new Peers(storageDir())
-    this.peersReady = false
 
     this.player = new Player(
       () => this._onTrackEnded(),
@@ -95,7 +94,6 @@ class App {
 
     try {
       await this.peers.ready()
-      this.peersReady = true
       this.peers.on('update', (id) => this._onDriveUpdate(id))
       this._startUpdates()
     } catch (e) {
@@ -546,7 +544,7 @@ class App {
   }
 
   async submitKey() {
-    if (!this.peersReady) return this._feedback('Sharing is unavailable right now.', true)
+    if (!this.peers.opened) return this._feedback('Sharing is unavailable right now.', true)
     if (!this.keyInput.value.trim()) return this._feedback('Paste a key first.', true)
     if (!this._checkKey()) return
     const id = await this.peers.add(this.keyInput.value)
@@ -576,11 +574,11 @@ class App {
   }
 
   _ownKey() {
-    return this.peersReady ? this.peers.ownKey : null
+    return this.peers.opened ? this.peers.ownKey : null
   }
 
   async clearDrive() {
-    if (!this.peersReady) return
+    if (!this.peers.opened) return
     const choice = await Alert.alert(
       'Clear your drive?',
       'Every song you shared is removed, for you and for everyone following your drive. ' +
@@ -624,7 +622,7 @@ class App {
   }
 
   async share() {
-    if (!this.peersReady) return this._status('Sharing is unavailable', true)
+    if (!this.peers.opened) return this._status('Sharing is unavailable', true)
     const tracks = this.tracks
     if (tracks.length === 0) return
     const result = await this.peers.publish(tracks, (done, total) => {
@@ -691,7 +689,7 @@ class App {
   }
 
   _renderDrives() {
-    if (!this.peersReady) {
+    if (!this.peers.opened) {
       this.driveList.empty = 'Sharing is unavailable'
       this.driveList.setItems([])
       return
