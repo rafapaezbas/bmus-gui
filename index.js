@@ -34,6 +34,12 @@ const NOW_PLAYING_WIDTH = 300
 const STATUS_MS = 4000
 
 const MAIN_STYLE = { flex: 1, flexDirection: 'column' }
+const PANEL_STYLE = (visible) => ({
+  ...MAIN_STYLE,
+  display: visible ? 'flex' : 'none',
+  alignItems: 'center',
+  padding: 40
+})
 
 const HOME = os.homedir()
 const MUSIC = join(HOME, 'Music')
@@ -54,7 +60,6 @@ class App {
     this._statusTimer = null
     this._queueSync = null
 
-    // dcent-beats: browsing is 'folder' (local files) or 'drive' (a Hyperdrive)
     this.mode = 'folder'
     this.driveId = null
     this.drives = [] // sidebar rows, from peers.list()
@@ -102,8 +107,6 @@ class App {
     this._renderDrives()
   }
 
-  // --- layout ------------------------------------------------------------------
-
   _buildSidebar() {
     this.folderName = text('', { fontSize: 15, fontWeight: 700, marginTop: 14 })
     this.folderPath = text('', { color: theme.faint, fontSize: 11, marginTop: 3 }, 2)
@@ -141,7 +144,11 @@ class App {
         spacer(),
         new Button('+  Add', () => this.openAddPanel(), { variant: 'ghost' }).root
       ]),
-      view({ height: 160 }, [this.driveList.root])
+      view({ height: 160 }, [this.driveList.root]),
+      divider('horizontal'),
+      view({ flexDirection: 'row', paddingHorizontal: 12, paddingVertical: 10 }, [
+        new Button('⚙  Settings', () => this.openSettings(), { variant: 'ghost' }).root
+      ])
     ])
   }
 
@@ -208,15 +215,15 @@ class App {
       view({ flex: 1, paddingHorizontal: 12, paddingBottom: 8 }, [this.trackList.root])
     ])
     this.addPanel = this._buildAddPanel()
+    this.settingsPanel = this._buildSettingsPanel()
 
     return view({ flex: 1, flexDirection: 'column', backgroundColor: theme.bg }, [
       this.browserMain,
-      this.addPanel
+      this.addPanel,
+      this.settingsPanel
     ])
   }
 
-  // Shown in the middle instead of a folder, to add someone's shared music.
-  // It explains what a key is, since nothing else in the app does.
   _buildAddPanel() {
     const step = (n, str) =>
       view({ flexDirection: 'row', gap: 12, marginTop: n === 1 ? 0 : 10 }, [
@@ -234,35 +241,12 @@ class App {
         text(str, { color: theme.text, fontSize: 13, flex: 1, marginTop: 3 }, 0)
       ])
 
-    this.keyInput = new TextInput()
-    this.keyInput.placeholder = 'Paste the key here (⌘V)'
-    this.keyInput.autoCorrect = false
-    this.keyInput.autoCapitalize = 'none'
-    // No macOS focus ring (a square blue outline that ignores the rounded
-    // corners); the border turns to the accent colour while typing instead.
-    this.keyInput.focusRing = false
-    const inputStyle = (focused) => ({
-      height: 40,
-      // The native field draws its text at the top, so the vertical padding
-      // shrinks it to one line and centres it
-      paddingHorizontal: 12,
-      paddingVertical: 11,
-      fontSize: 14,
-      color: theme.text,
-      backgroundColor: theme.surface,
-      borderRadius: 8,
-      borderWidth: 1,
-      borderColor: focused ? theme.accent : theme.border,
-      marginTop: 22
-    })
-    this.keyInput.style = inputStyle(false)
-    this.keyInput.on('focus', () => (this.keyInput.style = inputStyle(true)))
-    this.keyInput.on('blur', () => (this.keyInput.style = inputStyle(false)))
+    this.keyInput = input('Paste the key here (⌘V)', { marginTop: 22 })
     this.keyInput.on('change', () => this._checkKey())
     this.keyInput.on('submit', () => this.submitKey())
     this.keyFeedback = text('', { fontSize: 12, marginTop: 8 }, 2)
 
-    return view({ ...MAIN_STYLE, display: 'none', alignItems: 'center', padding: 40 }, [
+    return view(PANEL_STYLE(false), [
       view({ width: '100%', maxWidth: 540 }, [
         label('Shared music'),
         text("Listen to a friend's music", { fontSize: 26, fontWeight: 800, marginTop: 6 }),
@@ -282,7 +266,7 @@ class App {
         view({ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 14 }, [
           new Button('Paste from clipboard', () => this.pasteKey()).root,
           spacer(),
-          new Button('Cancel', () => this.closeAddPanel(), { variant: 'ghost' }).root,
+          new Button('Cancel', () => this._showPanel(null), { variant: 'ghost' }).root,
           new Button('Add', () => this.submitKey(), { variant: 'primary' }).root
         ]),
         text(
@@ -291,6 +275,59 @@ class App {
           { color: theme.faint, fontSize: 12, marginTop: 26, lineHeight: 17 },
           0
         )
+      ])
+    ])
+  }
+
+  _buildSettingsPanel() {
+    const hint = (str) =>
+      text(str, { color: theme.faint, fontSize: 12, marginTop: 6, lineHeight: 17 }, 0)
+    const fieldLabel = (str, marginTop = 16) =>
+      text(str, { fontSize: 13, fontWeight: 600, marginTop })
+
+    this.nameInput = input('My shared songs', { marginTop: 8 })
+    this.nameInput.on('submit', () => this.saveSettings())
+    this.relayInput = input('No relay', { marginTop: 8 })
+    this.relayInput.on('submit', () => this.saveSettings())
+    this.blindPeerInput = input('No blind peer', { marginTop: 8 })
+    this.blindPeerInput.on('submit', () => this.saveSettings())
+
+    this.profileCover = new Cover(72, 8)
+    this.removeImageButton = new Button('Remove', () => this._setPendingImage(null), {
+      variant: 'ghost'
+    })
+    this.settingsFeedback = text('', { fontSize: 12, marginTop: 12 }, 2)
+
+    return view(PANEL_STYLE(false), [
+      view({ width: '100%', maxWidth: 540 }, [
+        label('Settings'),
+        text('Your shared drive', { fontSize: 22, fontWeight: 800, marginTop: 6 }),
+        hint('Friends who follow your drive see its name and picture.'),
+        fieldLabel('Name'),
+        this.nameInput,
+        fieldLabel('Picture'),
+        view({ flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 8 }, [
+          this.profileCover.root,
+          new Button('Choose…', () => this.chooseImage()).root,
+          this.removeImageButton.root
+        ]),
+        hint('A JPEG or PNG of at most 1 MB.'),
+        text('Network', { fontSize: 22, fontWeight: 800, marginTop: 26 }),
+        fieldLabel('Relay key', 10),
+        this.relayInput,
+        hint('Connections go through this relay when your network blocks direct ones.'),
+        fieldLabel('Blind peer key'),
+        this.blindPeerInput,
+        hint(
+          'A blind peer keeps a copy of your drive, so friends can listen while bmus is ' +
+            'closed. Friends who follow you connect to it too.'
+        ),
+        this.settingsFeedback,
+        view({ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 14 }, [
+          spacer(),
+          new Button('Cancel', () => this._showPanel(null), { variant: 'ghost' }).root,
+          new Button('Save', () => this.saveSettings(), { variant: 'primary' }).root
+        ])
       ])
     ])
   }
@@ -405,8 +442,6 @@ class App {
     )
   }
 
-  // --- library -----------------------------------------------------------------
-
   async open(dir) {
     const generation = ++this.generation
     this.cwd = dir
@@ -416,7 +451,7 @@ class App {
 
     this.mode = 'folder'
     this.driveId = null
-    this._showPanel(false)
+    this._showPanel(null)
     this._showActions()
     this.driveList.select(-1)
     this.trackList.empty =
@@ -440,8 +475,6 @@ class App {
     this.open(this.cwd)
   }
 
-  // --- shared drives (dcent-beats) ----------------------------------------------
-
   async openDrive(id, { quiet = false } = {}) {
     const info = this.peers.info(id)
     if (!info) return
@@ -450,12 +483,13 @@ class App {
     this.driveId = id
     this._showActions()
     this.driveList.select(this.drives.findIndex((d) => d.id === id))
-    this._showPanel(false)
+    this._showPanel(null)
     this.trackList.empty = info.own
       ? "You haven't shared any songs yet.\nOpen a folder with MP3s and press Share with friends."
       : "Looking for your friend's computer…\nThis can take a few seconds."
     this.headerKind.text = info.own ? 'Your shared music' : 'Shared with you'
     this.headerTitle.text = driveName(info)
+    if (!quiet) this.headerCover.set(info.image)
     this.headerHint.text = info.own
       ? 'Friends can listen when you send them your key and keep bmus open.'
       : "Streaming from a friend's computer. Remove stops following it."
@@ -479,7 +513,9 @@ class App {
 
     for (const song of songs) this._rememberRemote(song)
     this.tracks = songs
-    if (!quiet) this.headerCover.set(null)
+    const image = this.peers.info(id)?.image
+    if (image) this.headerCover.set(image)
+    else if (!quiet) this.headerCover.set(null)
     this._renderHeaderMeta()
     this.trackList.setItems(
       songs.map((t, i) => this._trackRow(t, i)),
@@ -494,21 +530,16 @@ class App {
   }
 
   async openAddPanel() {
-    this._showPanel(true)
+    this._showPanel('add')
     this.keyInput.value = ''
     this._checkKey()
     this.keyInput.focus()
-    // Most people will have just copied the key, so offer it right away
     const clip = await Clipboard.getString().catch(() => '')
-    const id = Peers.parseKey(clip)
+    const id = Peers.parseInvite(clip)?.id
     if (id && !this.keyInput.value && id !== this._ownKey()) {
-      this.keyInput.value = id
+      this.keyInput.value = clip.trim()
       this._checkKey('Found a key on your clipboard. Press Add to listen.')
     }
-  }
-
-  closeAddPanel() {
-    this._showPanel(false)
   }
 
   async pasteKey() {
@@ -518,17 +549,16 @@ class App {
     this._checkKey()
   }
 
-  // Returns the key when the field holds a usable one, and explains when not.
   _checkKey(ok = 'That looks like a valid key.') {
     const value = this.keyInput.value.trim()
     if (!value) {
       this._feedback('')
       return null
     }
-    const id = Peers.parseKey(value)
+    const id = Peers.parseInvite(value)?.id
     if (!id) {
       this._feedback(
-        "That doesn't look like a key. A key is a 52 letter code — ask your friend to " +
+        "That doesn't look like a key. A key starts with a 52 letter code — ask your friend to " +
           'copy it again with Copy my key.',
         true
       )
@@ -549,7 +579,7 @@ class App {
     if (!this._checkKey()) return
     const id = await this.peers.add(this.keyInput.value)
     this._renderDrives()
-    this._showPanel(false)
+    this._showPanel(null)
     this.openDrive(id)
     this._status("Added. Looking for your friend's computer…")
   }
@@ -563,14 +593,81 @@ class App {
     }
   }
 
-  _showPanel(visible) {
-    this.addPanel.style = {
-      ...MAIN_STYLE,
-      display: visible ? 'flex' : 'none',
-      alignItems: 'center',
-      padding: 40
+  _showPanel(panel) {
+    this.addPanel.style = PANEL_STYLE(panel === 'add')
+    this.settingsPanel.style = PANEL_STYLE(panel === 'settings')
+    this.browserMain.style = { ...MAIN_STYLE, display: panel ? 'none' : 'flex' }
+  }
+
+  openSettings() {
+    this._showPanel('settings')
+    this._settingsFeedback('')
+    if (!this.peers.opened) {
+      this._settingsFeedback('Sharing is unavailable, so settings can’t be changed now.', true)
     }
-    this.browserMain.style = { ...MAIN_STYLE, display: visible ? 'none' : 'flex' }
+    const own = this.peers.opened ? this.peers.info(this.peers.ownKey) : null
+    const settings = this.peers.settings
+    this.nameInput.value = own?.name || ''
+    this.relayInput.value = settings.relay || ''
+    this.blindPeerInput.value = settings.blindPeer || ''
+    this.pendingImage = undefined // undefined keeps the current picture
+    this._renderProfileImage(own?.image || null)
+  }
+
+  chooseImage() {
+    if (os.platform() !== 'darwin') {
+      return this._settingsFeedback('Choosing a picture is only available on macOS.', true)
+    }
+    const { OpenPanel, ContentType } = require('bare-app-kit')
+    const panel = new OpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = ['jpeg', 'jpg', 'png']
+      .map((ext) => ContentType.withFilenameExtension(ext))
+      .filter(Boolean)
+    if (panel.runModal() !== OpenPanel.MODAL_RESPONSE.OK) return
+    const url = panel.urls[0]
+    if (url) this._setPendingImage(fileFromURL(url))
+  }
+
+  _setPendingImage(path) {
+    this.pendingImage = path
+    this._renderProfileImage(path)
+  }
+
+  _renderProfileImage(path) {
+    this.profileCover.set(path)
+    this.removeImageButton.setVisible(!!path)
+  }
+
+  async saveSettings() {
+    if (!this.peers.opened) return this._settingsFeedback('Sharing is unavailable right now.', true)
+    try {
+      await this.peers.setNetwork({
+        relay: this.relayInput.value,
+        blindPeer: this.blindPeerInput.value
+      })
+      await this.peers.setProfile({ name: this.nameInput.value, image: this.pendingImage })
+    } catch (e) {
+      return this._settingsFeedback(e.message, true)
+    }
+    this._renderDrives()
+    if (this.mode === 'drive' && this.driveId === this.peers.ownKey) {
+      this.openDrive(this.driveId, { quiet: true })
+    }
+    this._showPanel(null)
+    this._status('Settings saved')
+  }
+
+  _settingsFeedback(message, error = false) {
+    this.settingsFeedback.text = message
+    this.settingsFeedback.style = {
+      color: error ? theme.danger : theme.accent,
+      fontSize: 12,
+      marginTop: 12,
+      display: message ? 'flex' : 'none'
+    }
   }
 
   _ownKey() {
@@ -590,7 +687,6 @@ class App {
     )
     if (choice !== 1) return
 
-    // Take the drive's songs out of the queue first, their files are deleted
     const own = this.peers.ownKey
     const current = this.player.current
     if (current && current.remote && current.remote.id === own) this.stop()
@@ -615,7 +711,7 @@ class App {
 
   copyKey() {
     if (!this.driveId) return
-    Clipboard.setString(this.driveId)
+    Clipboard.setString(this.peers.invite(this.driveId))
     this._status(
       this.driveId === this._ownKey() ? 'Your key is copied. Send it to a friend.' : 'Key copied'
     )
@@ -628,7 +724,7 @@ class App {
     const result = await this.peers.publish(tracks, (done, total) => {
       this._status(`Sharing ${done} of ${total}…`)
     })
-    Clipboard.setString(this.peers.ownKey)
+    Clipboard.setString(this.peers.invite(this.peers.ownKey))
     const parts = []
     if (result.shared) parts.push(`Shared ${result.shared}`)
     if (result.existing) parts.push(`${result.existing} already shared`)
@@ -640,12 +736,6 @@ class App {
     this._renderDrives()
   }
 
-  // --- self updates ------------------------------------------------------------
-
-  // Updates come over the same swarm and storage as shared music, so they
-  // start once that is up. They install themselves and apply on the next
-  // launch. Without an upgrade link in package.json, or when running from
-  // out/, this does nothing.
   async _startUpdates() {
     this.updates = new Updates({
       dir: storageDir(),
@@ -723,8 +813,6 @@ class App {
     this.clearDriveButton.setVisible(drive && !!own)
   }
 
-  // Tags of a remote song come with the listing; seed the cache with them so
-  // rows render at once, and fetch the cover in the background.
   _rememberRemote(song) {
     const key = join(song.path, song.name)
     const existing = this.meta.get(key)
@@ -761,8 +849,6 @@ class App {
     this._loadTags(tracks, generation)
   }
 
-  // Read the tags of the folder in the background and fill rows in as they
-  // arrive, so the list shows up at once with file names first.
   async _loadTags(tracks, generation) {
     await mapLimit(tracks.slice(0, METADATA_LIMIT), METADATA_CONCURRENCY, async (t, i) => {
       if (generation !== this.generation) return
@@ -800,8 +886,6 @@ class App {
     }
   }
 
-  // --- metadata ----------------------------------------------------------------
-
   _info(t) {
     const cached = this.meta.get(join(t.path, t.name))
     if (cached && cached.value) return cached.value
@@ -829,10 +913,6 @@ class App {
     return entry.promise
   }
 
-  // --- playback ------------------------------------------------------------------
-
-  // Replace the queue with the listed tracks and start at `index`, the way
-  // double-clicking a song in an album works in most players.
   playFrom(index) {
     if (this.tracks.length === 0) return
     this.player.clear()
@@ -863,8 +943,6 @@ class App {
     return this._start(index)
   }
 
-  // Every way of starting a track ends here. Songs from a shared drive are
-  // downloaded first, since miniaudio plays files.
   async _start(index) {
     const track = this.player.playlist[index]
     if (!track) return
@@ -924,7 +1002,6 @@ class App {
     this._start(this.player.nextIndex())
   }
 
-  // Restart the track when it is past the first seconds, like most players.
   previous() {
     const { playlist, currentIndex } = this.player
     if (playlist.length === 0) return
@@ -957,8 +1034,6 @@ class App {
     this.next()
   }
 
-  // --- rendering -----------------------------------------------------------------
-
   _render() {
     const { playlist, currentIndex } = this.player
     if (!this.player.current) this.playing = false
@@ -983,7 +1058,6 @@ class App {
     }
   }
 
-  // Tags load after tracks are queued; update the rows in place once they do.
   _scheduleQueueSync() {
     if (this._queueSync) return
     this._queueSync = setTimeout(() => {
@@ -1071,6 +1145,38 @@ function clean(value) {
   return typeof value === 'string' ? value.replace(/\0/g, '').trim() : ''
 }
 
+// No macOS focus ring (a square blue outline that ignores the rounded
+// corners); the border turns to the accent colour while typing instead.
+function input(placeholder, extra = {}) {
+  const field = new TextInput()
+  field.placeholder = placeholder
+  field.autoCorrect = false
+  field.autoCapitalize = 'none'
+  field.focusRing = false
+  const style = (focused) => ({
+    height: 40,
+    // The native field draws its text at the top, so the vertical padding
+    // shrinks it to one line and centres it
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    fontSize: 14,
+    color: theme.text,
+    backgroundColor: theme.surface,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: focused ? theme.accent : theme.border,
+    ...extra
+  })
+  field.style = style(false)
+  field.on('focus', () => (field.style = style(true)))
+  field.on('blur', () => (field.style = style(false)))
+  return field
+}
+
+function fileFromURL(url) {
+  return url.startsWith('file://') ? decodeURIComponent(url.slice('file://'.length)) : url
+}
+
 function divider(direction) {
   return view(
     direction === 'vertical'
@@ -1090,13 +1196,12 @@ function formatLong(seconds) {
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
 }
 
-// Drives have no names in dcent-beats, so show a short form of the key
-function driveName({ id, own, label }) {
+function driveName({ id, own, label, name }) {
+  if (name) return name
   if (own) return 'My shared songs'
   return label || `Shared music ${id.slice(0, 6)}`
 }
 
-// Name a followed drive after what's in it: its main artist, or two of them
 function labelFor(songs) {
   const counts = new Map()
   for (const s of songs) {
@@ -1127,8 +1232,6 @@ async function exists(path) {
   }
 }
 
-// AppKit delivers ⌘V, ⌘C and ⌘Q through the menu bar, and bare-native does not
-// install one, so text fields can't paste without it
 if (os.platform() === 'darwin') {
   const Application = require('bare-app-kit/application')
   const defaultMenu = require('bare-app-kit/default-menu')
@@ -1140,7 +1243,6 @@ const window = new Window(1240, 780)
 if (window.native && 'title' in window.native) window.native.title = 'bmus'
 window.content(app.root).show()
 
-// AppKit quits when the last window closes; make sure audio stops with it.
 if (window.native && typeof window.native.on === 'function') {
   window.native.on('willClose', () => {
     app.player.stop()
