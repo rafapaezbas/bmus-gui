@@ -1153,6 +1153,11 @@ function input(placeholder, extra = {}) {
   field.autoCorrect = false
   field.autoCapitalize = 'none'
   field.focusRing = false
+  // bare-native leaves the AppKit field wrapping, so long invites spill onto a second line
+  if (os.platform() === 'darwin') {
+    const { LINE_BREAK_MODE } = require('bare-app-kit/control')
+    field._text.lineBreakMode = LINE_BREAK_MODE.TRUNCATING_TAIL
+  }
   const style = (focused) => ({
     height: 40,
     // The native field draws its text at the top, so the vertical padding
